@@ -65,6 +65,8 @@ mod cpi;
 mod logging;
 mod mem_ops;
 mod sysvar;
+#[cfg(feature = "syscall-timing")]
+pub mod syscall_timing;
 
 /// Error definitions
 // Note: `#[repr(u64)]` is used for `Self::discriminant`, but the actual
@@ -545,6 +547,10 @@ pub fn create_program_runtime_environment(
     )?;
 
     register_feature_gated_function!(result, enable_abiv2, "sol_assign_owner", SyscallAssignOwner)?;
+
+    // Benchmark-only: timestamps for measuring syscall round trips.
+    #[cfg(feature = "syscall-timing")]
+    syscall_timing::SyscallBenchTimestamp::register(&mut result, "sol_bench_timestamp")?;
 
     register_feature_gated_function!(
         result,

@@ -18,6 +18,7 @@ members = [
     "rust/abi_v1_v2_cpi",
     "rust/abi_v2_cpi",
     "rust/abi_v2_memory",
+    "rust/abi_v2_syscall_bench",
     "rust/account_mem",
     "rust/account_mem_deprecated",
     "rust/alloc",
@@ -169,6 +170,7 @@ solana-stake-history = { version = "2.1.0", features = ["serde", "sysvar", "winc
 # it needs a follow-up PR to fix, or a fixup to that commit to drop this entirely
 solana-stake-interface = { version = "=4.3.1", features = ["bincode"] }
 solana-svm = { path = "../../svm", version = "=4.5.0-alpha.4" }
+solana-syscalls = { path = "../../syscalls", version = "=4.5.0-alpha.4" }
 solana-svm-feature-set = { path = "../../svm-feature-set", version = "=4.5.0-alpha.4" }
 solana-svm-timings = { path = "../../svm-timings", version = "=4.5.0-alpha.4" }
 solana-svm-transaction = "8.0.0"
@@ -191,6 +193,8 @@ sbf_rust = []
 abi-v2 = []
 sbf_sanity_list = []
 sbpf-v3 = []
+# Benchmark-only: registers the `sol_bench_timestamp` syscall in the runtime.
+syscall-timing = ["solana-syscalls/syscall-timing"]
 dummy-for-ci-check = ["sbf_c", "sbf_rust", "sbf_sanity_list", "sbpf-v3"]
 # This was needed for ci
 stable-abi = []
@@ -233,6 +237,7 @@ solana-signer = "4.0.0"
 solana-stake-history = { workspace = true, features = ["wincode"] }
 solana-svm = { workspace = true, features = ["dev-context-only-utils"] }
 solana-svm-feature-set = { workspace = true }
+solana-syscalls = { workspace = true, features = ["agave-unstable-api"] }
 solana-svm-timings = { workspace = true }
 solana-svm-transaction = { workspace = true }
 solana-svm-type-overrides = { workspace = true }
@@ -246,6 +251,11 @@ solana-vote-interface = { workspace = true }
 solana-vote-program = { workspace = true }
 test-case = { workspace = true }
 wincode = { workspace = true }
+
+[[bench]]
+name = "abi_v2_syscalls"
+harness = false
+required-features = ["abi-v2", "syscall-timing"]
 
 [profile.dev]
 debug = "line-tables-only"
