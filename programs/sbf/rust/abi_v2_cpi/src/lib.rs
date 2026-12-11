@@ -365,6 +365,51 @@ fn resize_more_than_limit(
     );
 }
 
+const STACK_PATTERN: u64 = 0x0123_4567_89ab_cdef;
+const HEAP_PATTERN: u8 = 0xA5;
+const SCRIBBLE: u8 = 0x5A;
+
+/// Keeps values on the caller's stack and heap across an ABIv2 CPI and checks they are
+/// still readable afterwards, i.e. the caller's stack and heap regions are restored.
+unsafe fn caller_memory_survives_cpi(
+    tx_frame: &mut TransactionFrame,
+    ix_accounts: &[InstructionAccount],
+) {
+    let mut stack_values = [0u64; 16];
+    for (i, v) in stack_values.iter_mut().enumerate() {
+        *v = STACK_PATTERN.wrapping_add(i as u64);
+    }
+    let stack_values = core::hint::black_box(stack_values);
+    let heap_values = core::hint::black_box(vec![HEAP_PATTERN; 256]);
+
+    set_buffer_length(tx_frame.cpi_data_scratchpad.ptr(), 1);
+    *tx_frame
+        .cpi_data_scratchpad
+        .as_slice_mut()
+        .get_unchecked_mut(0) = 7;
+    let callee_program = ix_accounts.first().unwrap().index_in_transaction;
+    invoke_cpi(callee_program as u64, 0, 0);
+
+    for (i, v) in core::hint::black_box(&stack_values).iter().enumerate() {
+        assert_eq!(*v, STACK_PATTERN.wrapping_add(i as u64));
+    }
+    assert!(
+        core::hint::black_box(&heap_values)
+            .iter()
+            .all(|b| *b == HEAP_PATTERN)
+    );
+    // The heap must also still be usable for new allocations.
+    let fresh = core::hint::black_box(vec![HEAP_PATTERN; 64]);
+    assert!(fresh.iter().all(|b| *b == HEAP_PATTERN));
+}
+
+/// CPI callee for `caller_memory_survives_cpi`: overwrites its own stack and heap.
+fn scribble_stack_and_heap() {
+    let stack = core::hint::black_box([SCRIBBLE; 1024]);
+    let heap = core::hint::black_box(vec![SCRIBBLE; 1024]);
+    core::hint::black_box((&stack, &heap));
+}
+
 #[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn entrypoint(
@@ -403,6 +448,8 @@ pub unsafe extern "C" fn entrypoint(
         3 => perform_checks_inside_cpi(tx_frame, current_ix),
         4 => cpi_into_v1_and_then_v2(tx_frame, tx_accounts_metadata, ix_accounts),
         5 => resize_more_than_limit(ix_accounts, tx_accounts_metadata),
+        6 => caller_memory_survives_cpi(tx_frame, ix_accounts),
+        7 => scribble_stack_and_heap(),
         _ => panic!("Unexpected case"),
     }
 

@@ -8583,6 +8583,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "solana-sbf-rust-abi-v2-noop"
+version = "4.5.0-alpha.4"
+
+[[package]]
 name = "solana-sbf-rust-abi-v2-syscall-bench"
 version = "4.5.0-alpha.4"
 dependencies = [

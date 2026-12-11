@@ -6,6 +6,7 @@ use {
         translate_accounts_rust, translate_accounts_v2, translate_instruction_c,
         translate_instruction_rust, translate_instruction_v2, translate_signers,
     },
+    solana_sbpf::memory_region::MemoryRegion,
 };
 
 /// Cross-program invocation called from Rust
@@ -140,6 +141,10 @@ impl SyscallInvokeSigned for SyscallInvokeSignedV2 {
     }
 }
 
+/// Number of leading regions in an SBPFv4 memory mapping that belong to the executing program
+/// (rodata, text, stack and heap), as configured by `configure_program_regions`.
+const ABI_V2_PROGRAM_REGIONS: usize = 4;
+
 /// Cross-program invocation called from `sol_invoke_signed_v2`
 pub struct SyscallInvokeSignedABIV2 {}
 
@@ -181,8 +186,28 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallInvokeSignedABI
             invoke_context,
         )?;
 
+        // ABIv2 instructions share one memory mapping, and an ABIv2 callee replaces its
+        // program regions (rodata, text, stack, heap) with its own when its VM is created.
+        // Save the caller's so they can be restored once the callee returns.
+        let program_regions: [MemoryRegion; ABI_V2_PROGRAM_REGIONS] = {
+            let regions = invoke_context
+                .memory_contexts
+                .memory_mapping_mut()?
+                .get_regions_mut();
+            std::array::from_fn(|i| regions[i].clone())
+        };
+
         // Invoke program
-        invoke_context.internal_native_invoke(&signers)?;
+        let invoke_result = invoke_context.internal_native_invoke(&signers);
+
+        // Restore the caller's program regions, even on failure, so the mapping never refers
+        // to the callee's (already recycled) stack and heap.
+        invoke_context
+            .memory_contexts
+            .memory_mapping_mut()?
+            .get_regions_mut()[..ABI_V2_PROGRAM_REGIONS]
+            .clone_from_slice(&program_regions);
+        invoke_result?;
 
         // Update the account permissions and pointers
         let transaction_context = &mut invoke_context.transaction_context;

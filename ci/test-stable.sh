@@ -58,6 +58,7 @@ abi_v2_benchmarks() {
 
     pushd programs/sbf
     $cargo_build_sbf --arch v3 --abi-v2 --manifest-path rust/abi_v2_syscall_bench/Cargo.toml
+    $cargo_build_sbf --arch v3 --abi-v2 --manifest-path rust/abi_v2_noop/Cargo.toml
 
     SBF_OUT_DIR=target/deploy cargo bench --features=abi-v2,dev-context-only-utils --bench abi_v2_syscalls
     popd

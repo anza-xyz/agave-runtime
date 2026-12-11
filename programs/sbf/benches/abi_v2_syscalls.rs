@@ -1,6 +1,14 @@
 //! Measures the round-trip cost of ABIv2 syscalls (`sol_assign_owner`,
-//! `sol_transfer_lamports`): leaving the VM, running the syscall body, and
-//! returning to the VM.
+//! `sol_transfer_lamports`, `sol_set_buffer_length`): leaving the VM, running
+//! the syscall body, and returning to the VM.
+//!
+//! `sol_set_buffer_length` resizes to `RESIZE_LEN` (500) bytes in every region
+//! kind it supports: account payloads (starting from several shared sizes, so
+//! both the clone-and-grow and the prefix-copy shrink paths run), the return
+//! data scratchpad, and the CPI instruction data and accounts scratchpads.
+//!
+//! `sol_invoke_signed_abi_v2` calls an ABIv2 noop program (`rust/abi_v2_noop`),
+//! with no accounts or data, and forwarding the caller's accounts plus data.
 //!
 //! Each syscall is bracketed by two `sol_bench_timestamp` calls; a back-to-back
 //! pair of timestamps recorded right before it on the same account is
@@ -13,6 +21,7 @@
 //! ```text
 //! cd programs/sbf
 //! cargo-build-sbf --arch v3 --abi-v2 --manifest-path rust/abi_v2_syscall_bench/Cargo.toml
+//! cargo-build-sbf --arch v3 --abi-v2 --manifest-path rust/abi_v2_noop/Cargo.toml
 //! SBF_OUT_DIR=target/deploy cargo bench --features=abi-v2,dev-context-only-utils --bench abi_v2_syscalls
 //! ```
 //!
@@ -27,6 +36,7 @@ use {
     solana_runtime::{
         bank::Bank,
         bank_client::BankClient,
+        bank_forks::BankForks,
         genesis_utils::{GenesisConfigInfo, create_genesis_config_with_default_rent},
         loader_utils::load_upgradeable_program_and_advance_slot,
     },
@@ -36,7 +46,10 @@ use {
     solana_svm_timings::ExecuteTimings,
     solana_syscalls::syscall_timing,
     solana_transaction::Transaction,
-    std::{collections::BTreeMap, sync::Arc},
+    std::{
+        collections::BTreeMap,
+        sync::{Arc, RwLock},
+    },
 };
 
 // Must match `rust/abi_v2_syscall_bench`.
@@ -47,8 +60,22 @@ const TAG_ASSIGN_SAME: u64 = 3;
 const TAG_TRIVIAL: u64 = 4;
 const TAG_TRANSFER_FIRST: u64 = 5;
 const TAG_TRANSFER_REPEAT: u64 = 6;
+const TAG_RESIZE_FIRST: u64 = 7;
+const TAG_RESIZE_SAME: u64 = 8;
+const TAG_RESIZE_SHRINK: u64 = 9;
+const TAG_RESIZE_GROW: u64 = 10;
+const TAG_CPI_FIRST: u64 = 11;
+const TAG_CPI_EMPTY: u64 = 12;
+const TAG_CPI_ACCOUNTS: u64 = 13;
 const MODE_ASSIGN_OWNER: u8 = 0;
 const MODE_TRANSFER_LAMPORTS: u8 = 1;
+const MODE_RESIZE_ACCOUNT: u8 = 2;
+const MODE_RESIZE_SCRATCHPAD: u8 = 3;
+const MODE_CPI: u8 = 4;
+const SCRATCHPAD_RETURN_DATA: u8 = 0;
+const SCRATCHPAD_CPI_DATA: u8 = 1;
+const SCRATCHPAD_CPI_ACCOUNTS: u8 = 2;
+const RESIZE_LEN: usize = 500;
 
 const MINT_LAMPORTS: u64 = 1_000_000_000_000_000;
 const ACCOUNT_LAMPORTS: u64 = 1_000_000_000;
@@ -61,6 +88,13 @@ fn tag_name(tag: u64) -> &'static str {
         TAG_TRIVIAL => "sol_remaining_compute_units",
         TAG_TRANSFER_FIRST => "transfer_lamports (first)",
         TAG_TRANSFER_REPEAT => "transfer_lamports (repeat)",
+        TAG_RESIZE_FIRST => "set_buffer_length (first -> 500)",
+        TAG_RESIZE_SAME => "set_buffer_length (500 -> 500)",
+        TAG_RESIZE_SHRINK => "set_buffer_length (500 -> 0)",
+        TAG_RESIZE_GROW => "set_buffer_length (0 -> 500, warm)",
+        TAG_CPI_FIRST => "invoke noop (first, empty)",
+        TAG_CPI_EMPTY => "invoke noop (empty)",
+        TAG_CPI_ACCOUNTS => "invoke noop (accounts + 32B data)",
         _ => "unknown",
     }
 }
@@ -69,7 +103,12 @@ struct Env {
     bank: Arc<Bank>,
     mint_keypair: Keypair,
     program_id: Pubkey,
+    noop_program_id: Pubkey,
     ticks_per_ns: f64,
+    /// The program cache upgrades a weak reference to the fork graph when it
+    /// loads a program deployed after the root (e.g. the CPI callee), so the
+    /// forks must outlive every transaction.
+    _bank_forks: Arc<RwLock<BankForks>>,
 }
 
 impl Env {
@@ -82,27 +121,41 @@ impl Env {
         let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
         let mut bank_client = BankClient::new_shared(bank.clone());
         let authority_keypair = Keypair::new();
-        let (bank, program_id) = load_upgradeable_program_and_advance_slot(
+        let (_, program_id) = load_upgradeable_program_and_advance_slot(
             &mut bank_client,
             &bank_forks,
             &mint_keypair,
             &authority_keypair,
             "solana_sbf_rust_abi_v2_syscall_bench",
         );
+        let (bank, noop_program_id) = load_upgradeable_program_and_advance_slot(
+            &mut bank_client,
+            &bank_forks,
+            &mint_keypair,
+            &authority_keypair,
+            "solana_sbf_rust_abi_v2_noop",
+        );
         assert!(bank_client.get_account(&program_id).unwrap().is_some());
+        assert!(bank_client.get_account(&noop_program_id).unwrap().is_some());
         Self {
             bank,
             mint_keypair,
             program_id,
+            noop_program_id,
+            _bank_forks: bank_forks,
             ticks_per_ns: syscall_timing::calibrate_ticks_per_ns(),
         }
     }
 
     fn new_account(&self, owner: Pubkey) -> Pubkey {
+        self.new_account_with_data(owner, 0)
+    }
+
+    fn new_account_with_data(&self, owner: Pubkey, data_len: usize) -> Pubkey {
         let key = Pubkey::new_unique();
         let account = AccountSharedData::create_from_existing_shared_data(
             ACCOUNT_LAMPORTS,
-            Arc::new(Vec::new()),
+            Arc::new(vec![0xAB; data_len]),
             owner,
             false,
             0,
@@ -279,6 +332,61 @@ fn bench_transfer_lamports(env: &Env, rounds: usize, accounts: usize) -> Samples
     samples
 }
 
+/// Fresh program-owned accounts holding `initial_len` bytes. Each payload is
+/// resized to `RESIZE_LEN` (first, still shared), then `RESIZE_LEN`, 0 and
+/// `RESIZE_LEN` again.
+fn bench_resize_account(env: &Env, rounds: usize, accounts: usize, initial_len: usize) -> Samples {
+    let mut samples = Samples::default();
+    for round in 0..rounds {
+        let keys: Vec<Pubkey> = (0..accounts)
+            .map(|_| env.new_account_with_data(env.program_id, initial_len))
+            .collect();
+        let metas = keys.iter().map(|k| AccountMeta::new(*k, false)).collect();
+        let stamps = env.execute(&[MODE_RESIZE_ACCOUNT], metas);
+        if round == 0 {
+            // The payload was shrunk to 0 and regrown, so only zeros remain.
+            for key in &keys {
+                assert_eq!(env.bank.get_account(key).unwrap().data(), &[0; RESIZE_LEN]);
+            }
+        }
+        samples.record(&stamps, env.ticks_per_ns);
+    }
+    samples
+}
+
+/// Resizes one transaction-wide scratchpad `iterations` times per transaction.
+/// Accounts are irrelevant; `iterations` plays the role of the account count.
+fn bench_resize_scratchpad(env: &Env, rounds: usize, iterations: usize, region: u8) -> Samples {
+    let iterations = u8::try_from(iterations).unwrap();
+    let mut samples = Samples::default();
+    for _ in 0..rounds {
+        // A unique (unused) account keeps the transactions distinct, otherwise
+        // the bank rejects every repeat as `AlreadyProcessed`.
+        let metas = vec![AccountMeta::new_readonly(Pubkey::new_unique(), false)];
+        let stamps = env.execute(&[MODE_RESIZE_SCRATCHPAD, region, iterations], metas);
+        samples.record(&stamps, env.ticks_per_ns);
+    }
+    samples
+}
+
+/// `iterations` groups per transaction, each with two CPIs into the noop
+/// program: one empty, one forwarding `accounts` fresh writable accounts.
+fn bench_cpi(env: &Env, rounds: usize, iterations: usize, accounts: usize) -> Samples {
+    let iterations = u8::try_from(iterations).unwrap();
+    let mut samples = Samples::default();
+    for _ in 0..rounds {
+        let metas = std::iter::once(AccountMeta::new_readonly(env.noop_program_id, false))
+            .chain((0..accounts).map(|_| AccountMeta::new(env.new_account(env.program_id), false)))
+            .collect();
+        let stamps = env.execute(&[MODE_CPI, iterations], metas);
+        samples.record(&stamps, env.ticks_per_ns);
+    }
+    samples
+}
+
+/// Instruction trace limit is 64: one top-level instruction plus two CPIs per group.
+const CPI_ITERATIONS: usize = 24;
+
 const ROUNDS: usize = 500;
 const ACCOUNTS: usize = 24;
 
@@ -306,5 +414,30 @@ fn main() {
 
     for (name, bench) in benches {
         bench(&env, ROUNDS, ACCOUNTS).print(name);
+    }
+
+    // Shared payloads: smaller ones are cloned then zero-extended, larger ones
+    // only have their retained prefix copied, an equal one is copied whole.
+    for initial_len in [0, 250, RESIZE_LEN, 1000, 10 * 1024] {
+        bench_resize_account(&env, ROUNDS, ACCOUNTS, initial_len).print(&format!(
+            "sol_set_buffer_length: account payload, shared {initial_len} bytes -> {RESIZE_LEN}"
+        ));
+    }
+    for (region, name) in [
+        (SCRATCHPAD_RETURN_DATA, "return data scratchpad"),
+        (SCRATCHPAD_CPI_DATA, "CPI instruction data scratchpad"),
+        (
+            SCRATCHPAD_CPI_ACCOUNTS,
+            "CPI instruction accounts scratchpad",
+        ),
+    ] {
+        bench_resize_scratchpad(&env, ROUNDS, ACCOUNTS, region)
+            .print(&format!("sol_set_buffer_length: {name} -> {RESIZE_LEN}"));
+    }
+
+    for accounts in [1, ACCOUNTS - 1] {
+        bench_cpi(&env, ROUNDS, CPI_ITERATIONS, accounts).print(&format!(
+            "sol_invoke_signed_abi_v2: noop program, {accounts} forwarded writable account(s)"
+        ));
     }
 }
