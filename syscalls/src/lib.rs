@@ -9759,6 +9759,12 @@ mod tests {
 
         // Not even after returning from CPI
         invoke_context.pop().unwrap();
+        invoke_context
+            .memory_contexts
+            .memory_mapping_mut()
+            .unwrap()
+            .initialize()
+            .unwrap();
         let result = SyscallSetBufferLength::rust(
             &mut invoke_context,
             GUEST_INSTRUCTION_DATA_BASE_ADDRESS.saturating_add(MM_REGION_SIZE.saturating_mul(2)),

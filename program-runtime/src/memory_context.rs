@@ -25,7 +25,7 @@ use {
 enum MemoryContextType {
     ABIv1(MemoryContext),
     Placeholder,
-    ABIv2,
+    ABIv2(Vec<MemoryRegion>),
 }
 
 pub struct MemoryContexts {
@@ -60,7 +60,7 @@ impl MemoryContexts {
         match self.contexts.last().ok_or(InstructionError::CallDepth)? {
             MemoryContextType::ABIv1(ctx) => Ok(ctx),
             MemoryContextType::Placeholder => Err(InstructionError::ProgramEnvironmentSetupFailure),
-            MemoryContextType::ABIv2 => Err(InstructionError::InvalidAccountData),
+            MemoryContextType::ABIv2(_) => Err(InstructionError::InvalidAccountData),
         }
     }
 
@@ -74,7 +74,7 @@ impl MemoryContexts {
         match context {
             MemoryContextType::ABIv1(ctx) => Ok(ctx),
             MemoryContextType::Placeholder => Err(InstructionError::ProgramEnvironmentSetupFailure),
-            MemoryContextType::ABIv2 => Err(InstructionError::ProgramEnvironmentSetupFailure),
+            MemoryContextType::ABIv2(_) => Err(InstructionError::ProgramEnvironmentSetupFailure),
         }
     }
 
@@ -84,7 +84,7 @@ impl MemoryContexts {
             MemoryContextType::Placeholder => {
                 return Err(InstructionError::ProgramEnvironmentSetupFailure);
             }
-            MemoryContextType::ABIv2 => &self.abiv2_mappings,
+            MemoryContextType::ABIv2(_) => &self.abiv2_mappings,
         };
 
         Ok(mapping)
@@ -100,7 +100,7 @@ impl MemoryContexts {
             MemoryContextType::Placeholder => {
                 return Err(InstructionError::ProgramEnvironmentSetupFailure);
             }
-            MemoryContextType::ABIv2 => &mut self.abiv2_mappings,
+            MemoryContextType::ABIv2(_) => &mut self.abiv2_mappings,
         };
 
         Ok(mapping)
@@ -118,12 +118,10 @@ impl MemoryContexts {
     #[cfg(feature = "dev-context-only-utils")]
     pub fn mock_set_mapping_abi_v2(&mut self, memory_mapping: MemoryMapping) {
         *self.abiv2_mappings = memory_mapping;
-        self.contexts = vec![MemoryContextType::ABIv2];
+        self.contexts = vec![MemoryContextType::ABIv2(Vec::new())];
     }
 
     pub fn push(&mut self, transaction_context: &TransactionContext) {
-        // We are only pushing a placeholder to be configured later
-        self.contexts.push(MemoryContextType::Placeholder);
         if self.abi_v2_regions_exist() {
             // The instruction trace length has changed so we need to update the
             // underlying mapping
@@ -135,11 +133,31 @@ impl MemoryContexts {
                 transaction_context.instruction_trace_as_raw_slice(),
                 INSTRUCTION_TRACE_AREA,
             );
+
+            // If the top program is an ABIv2 program, we must store the rodata, text (empty),
+            // heap and stack, so that they are restored later.
+            if let Some(MemoryContextType::ABIv2(inner_vec)) = self.contexts.last_mut()
+                && inner_vec.is_empty()
+            {
+                let regions = self.abiv2_mappings.get_regions();
+                inner_vec.extend_from_slice(regions.get(0..4).expect("Regions must have been set"));
+            }
         }
+
+        // We are only pushing a placeholder to be configured later
+        self.contexts.push(MemoryContextType::Placeholder);
     }
 
     pub fn pop(&mut self) {
         self.contexts.pop();
+        // Restore the rodata, text (empty), heap and stack
+        if let Some(MemoryContextType::ABIv2(inner_vec)) = self.contexts.last() {
+            let regions = self.abiv2_mappings.get_regions_mut();
+            regions
+                .get_mut(0..4)
+                .expect("Regions must have been set")
+                .clone_from_slice(inner_vec);
+        }
     }
 
     pub fn abi_v2_regions_exist(&self) -> bool {
@@ -166,7 +184,7 @@ impl MemoryContexts {
         *self
             .contexts
             .last_mut()
-            .ok_or(InstructionError::CallDepth)? = MemoryContextType::ABIv2;
+            .ok_or(InstructionError::CallDepth)? = MemoryContextType::ABIv2(Vec::new());
         Ok(())
     }
 
@@ -179,7 +197,7 @@ impl MemoryContexts {
             self.contexts
                 .get(self.contexts.len().saturating_sub(2))
                 .ok_or(InstructionError::CallDepth)?,
-            MemoryContextType::ABIv2
+            MemoryContextType::ABIv2(_)
         ))
     }
 

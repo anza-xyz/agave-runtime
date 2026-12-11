@@ -785,6 +785,43 @@ fn test_basic_cpi() {
 }
 
 #[test]
+fn test_caller_memory_restore() {
+    let GenesisConfigInfo {
+        genesis_config,
+        mint_keypair,
+        ..
+    } = create_genesis_config_with_default_rent(MINT_LAMPORTS);
+
+    let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+    let mut bank_client = BankClient::new_shared(bank.clone());
+    let authority_keypair = Keypair::new();
+
+    let (_, base_program_id) = load_upgradeable_program_and_advance_slot(
+        &mut bank_client,
+        &bank_forks,
+        &mint_keypair,
+        &authority_keypair,
+        "solana_sbf_rust_abi_v2_cpi",
+    );
+
+    let (bank, cpi_program_id) = load_upgradeable_program_and_advance_slot(
+        &mut bank_client,
+        &bank_forks,
+        &mint_keypair,
+        &authority_keypair,
+        "solana_sbf_rust_abi_v2_cpi",
+    );
+
+    let metas = vec![AccountMeta::new_readonly(cpi_program_id, false)];
+    let ix = Instruction::new_with_bytes(base_program_id, &[6u8], metas);
+    let message = Message::new(&[ix], Some(&mint_keypair.pubkey()));
+    let tx = Transaction::new(&[&mint_keypair], message, bank.last_blockhash());
+    let (_, _, logs, _) = process_transaction_and_record_inner(&bank, tx);
+
+    assert!(logs.last().unwrap().contains("success"), "{logs:#?}");
+}
+
+#[test]
 fn test_cpi_into_v1() {
     let GenesisConfigInfo {
         genesis_config,
