@@ -1,6 +1,7 @@
 use {
     crate::invoke_context::{BpfAllocator, InvokeContext},
     solana_instruction_error::InstructionError,
+    solana_program_entrypoint::HEAP_START_ADDRESS,
     solana_sbpf::{
         ebpf::{MM_BYTECODE_START, MM_HEAP_START, MM_REGION_SIZE, MM_RODATA_START, MM_STACK_START},
         elf::Executable,
@@ -20,7 +21,12 @@ use {
             TRANSACTION_FRAME_ADDRESS, abiv2_region_index_from_vm_address,
         },
     },
+    std::ops::RangeInclusive,
 };
+
+const PROGRAM_SPECIFIC_RANGE: RangeInclusive<usize> =
+    abiv2_region_index_from_vm_address(MM_RODATA_START)
+        ..=abiv2_region_index_from_vm_address(HEAP_START_ADDRESS);
 
 enum MemoryContextType {
     ABIv1(MemoryContext),
@@ -140,7 +146,11 @@ impl MemoryContexts {
                 && inner_vec.is_empty()
             {
                 let regions = self.abiv2_mappings.get_regions();
-                inner_vec.extend_from_slice(regions.get(0..4).expect("Regions must have been set"));
+                inner_vec.extend_from_slice(
+                    regions
+                        .get(PROGRAM_SPECIFIC_RANGE)
+                        .expect("Regions must have been set"),
+                );
             }
         }
 
@@ -154,7 +164,7 @@ impl MemoryContexts {
         if let Some(MemoryContextType::ABIv2(inner_vec)) = self.contexts.last() {
             let regions = self.abiv2_mappings.get_regions_mut();
             regions
-                .get_mut(0..4)
+                .get_mut(PROGRAM_SPECIFIC_RANGE)
                 .expect("Regions must have been set")
                 .clone_from_slice(inner_vec);
         }
