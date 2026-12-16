@@ -425,8 +425,20 @@ pub fn execute<'a, 'b: 'a>(
 
         let mut call_frames =
             MEMORY_POOL.with_borrow_mut(|memory_pool| memory_pool.get_call_frames());
+        // Benchmarks subtract the callee's own execution from the CPI round trip.
+        #[cfg(feature = "dev-context-only-utils")]
+        let is_cpi_callee =
+            vm.context().get_stack_height() > solana_instruction::TRANSACTION_LEVEL_STACK_HEIGHT;
+        #[cfg(feature = "dev-context-only-utils")]
+        if is_cpi_callee {
+            crate::bench_timing::record_callee_execute();
+        }
         let (compute_units_consumed, result) =
             vm.execute_program(executable, &mut execution_mode, &mut call_frames);
+        #[cfg(feature = "dev-context-only-utils")]
+        if is_cpi_callee {
+            crate::bench_timing::record_callee_execute();
+        }
         let register_trace = std::mem::take(&mut vm.register_trace);
         MEMORY_POOL.with_borrow_mut(|memory_pool| {
             memory_pool.put_stack(stack);

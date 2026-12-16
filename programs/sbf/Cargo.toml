@@ -18,6 +18,7 @@ members = [
     "rust/abi_v1_v2_cpi",
     "rust/abi_v2_cpi",
     "rust/abi_v2_memory",
+    "rust/abi_v2_noop",
     "rust/abi_v2_syscall_bench",
     "rust/account_mem",
     "rust/account_mem_deprecated",
